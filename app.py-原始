@@ -1,0 +1,187 @@
+from flask import Flask, render_template, request, jsonify
+import pandas as pd
+import os
+from datetime import datetime
+import glob
+
+app = Flask(__name__)
+
+DATA_DIR = "stock_data_cache"
+STOCK_LIST_CACHE = "stock_list_cache.csv"
+
+
+# ... (保留原有的 calculate_top_50 函数不变) ...
+
+def calculate_top_50(target_date_str):
+    """核心逻辑：遍历本地 CSV，计算指定日期的 10 日涨幅，返回前 50 名"""
+    results = []
+    target_dt = datetime.strptime(target_date_str, "%Y-%m-%d")
+    target_num = target_dt.strftime("%Y%m%d")
+    csv_files = glob.glob(os.path.join(DATA_DIR, "*.csv"))
+
+    if not csv_files:
+        return [], "未找到本地数据，请先运行 download_data.py"
+
+    # 预加载股票名称映射
+    stock_names = {}
+    try:
+        df_map = pd.read_csv(STOCK_LIST_CACHE)
+        stock_names = dict(zip(df_map['ts_code'].astype(str), df_map['name']))
+    except:
+        pass
+
+    for file_path in csv_files:
+        try:
+            df = pd.read_csv(file_path)
+            if 'trade_date' not in df.columns: continue
+
+            df['date_str'] = df['trade_date'].astype(str)
+            history = df[df['date_str'] <= target_num].copy()
+
+            if len(history) < 11: continue
+
+            current_day_data = history[history['date_str'] == target_num]
+
+            if not current_day_data.empty:
+                current_close = current_day_data.iloc[0]['close']
+                idx_list = history[history['date_str'] == target_num].index.tolist()
+                if not idx_list: continue
+                current_idx = idx_list[0]
+                if current_idx < 10: continue
+                past_idx = current_idx - 10
+                past_close = history.iloc[past_idx]['close']
+            else:
+                if len(history) < 11: continue
+                current_close = history.iloc[-1]['close']
+                past_close = history.iloc[-11]['close']
+
+            if past_close == 0: continue
+
+            pct_change = (current_close - past_close) / past_close * 100
+
+            filename = os.path.basename(file_path)
+            code_raw = filename.replace('.csv', '').replace('_', '.')
+
+            results.append({
+                "code": code_raw,
+                "name": stock_names.get(code_raw, "未知"),
+                "change": round(pct_change, 2),
+                "price": round(current_close, 2)
+            })
+        except Exception:
+            continue
+
+    if not results:
+        return [], "该日期无数据或非交易日"
+
+    results.sort(key=lambda x: x['change'], reverse=True)
+    return results[:50], None
+
+
+@app.route('/api/chart')
+def get_chart_data():
+    """
+    获取指定股票在指定日期前 20 天、后 10 天的 K 线数据
+    参数: code (如 000001.SZ), date (YYYY-MM-DD)
+    """
+    ts_code = request.args.get('code')
+    date_str = request.args.get('date')
+
+    if not ts_code or not date_str:
+        return jsonify({"error": "缺少参数"}), 400
+
+    file_name = f"{ts_code.replace('.', '_')}.csv"
+    file_path = os.path.join(DATA_DIR, file_name)
+
+    if not os.path.exists(file_path):
+        return jsonify({"error": "未找到该股票数据文件"}), 404
+
+    try:
+        df = pd.read_csv(file_path)
+        df['date_str'] = df['trade_date'].astype(str)
+
+        target_dt = datetime.strptime(date_str, "%Y-%m-%d")
+        target_num = target_dt.strftime("%Y%m%d")
+
+        # 1. 找到目标日期的索引位置
+        # 筛选出 <= 目标日期的数据，用于找索引
+        history_before = df[df['date_str'] <= target_num]
+
+        if history_before.empty:
+            return jsonify({"error": "该日期前无数据"}), 400
+
+        # 获取目标日期在原始 DataFrame 中的索引 (如果有多个匹配取最后一个，通常只有一个)
+        # 注意：如果目标日期不是交易日，我们取最近的一个小于等于它的日期作为基准点，或者严格匹配
+        # 这里采用严格匹配，如果当天停牌无数据，则尝试找最近的
+        target_indices = df[df['date_str'] == target_num].index.tolist()
+
+        base_idx = -1
+        actual_target_date_str = target_num
+
+        if target_indices:
+            base_idx = target_indices[-1]
+        else:
+            # 如果当天无数据，取小于目标日期的最后一天作为“当前”参考点，并在图上标记实际日期
+            last_available_idx = history_before.index[-1]
+            base_idx = last_available_idx
+            actual_target_date_str = str(df.loc[base_idx, 'trade_date'])
+            # 也可以选择直接报错，但为了体验，我们展示包含该时间段的数据
+
+        # 2. 计算切片范围 [start_idx, end_idx]
+        start_idx = max(0, base_idx - 20)  # 前 20 天
+        end_idx = min(len(df), base_idx + 11)  # 后 10 天 (切片不包含 end，所以 +11)
+
+        chart_data = df.iloc[start_idx:end_idx].copy()
+
+        data_list = []
+        mark_index = -1  # 记录目标日期在返回列表中的索引，用于前端标记
+
+        for i, (_, row) in enumerate(chart_data.iterrows()):
+            k_line = [row['open'], row['close'], row['low'], row['high']]
+            volume = int(row['vol'])
+            date_label = str(row['trade_date'])
+
+            # 判断是否是目标日期（或我们选定的基准日期）
+            is_target = (date_label == actual_target_date_str)
+            if is_target:
+                mark_index = i
+
+            data_list.append({
+                "date": date_label,
+                "kline": k_line,
+                "volume": volume,
+                "is_target": is_target  # 标记是否为选中日期
+            })
+
+        return jsonify({
+            "code": ts_code,
+            "target_date": actual_target_date_str,
+            "mark_index": mark_index,
+            "data": data_list
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/')
+def index():
+    default_date = datetime.now().strftime("%Y-%m-%d")
+    return render_template('index.html', default_date=default_date)
+
+
+@app.route('/api/rank')
+def get_rank():
+    date_str = request.args.get('date')
+    if not date_str:
+        return jsonify({"error": "请选择日期"}), 400
+    data, error = calculate_top_50(date_str)
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify(data)
+
+
+if __name__ == '__main__':
+    print("🚀 启动复盘系统...")
+    print(f"📂 数据目录：{os.path.abspath(DATA_DIR)}")
+    app.run(debug=True, host='0.0.0.0', port=5050)
